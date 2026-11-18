@@ -8,7 +8,7 @@ from app.worker import run_background_task
 
 app = FastAPI(title="API Multi-Agente - Charcutería La Merced", version="1.0.0")
 
-# Almacenamiento en memoria RAM para las tareas en entorno local (tipado nativo moderno)
+# Almacenamiento en memoria RAM para las tareas en entorno local
 job_store: dict[str, dict] = {}
 
 agent_graph = build_agent_graph()
@@ -40,11 +40,23 @@ async def get_task_status(job_id: str):
 
 @app.post("/tasks/{job_id}/approve")
 async def approve_task(job_id: str, approval: ApprovalRequest):
+    job_data = job_store.get(job_id)
+    if not job_data:
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
+    
+    # Recuperamos la tarea original guardada al encolar para no perder la query
+    task_description = job_data.get("task", "Salame")
     config = {"configurable": {"thread_id": job_id}}
+    
     try:
-        # Ejecución asíncrona del grafo para reanudar o procesar el flujo
-        result = await agent_graph.ainvoke({"messages": [str(approval.approved)]}, config)
-        job_store[job_id] = {"status": "DONE", "result": str(result)}
+        # Invocación asíncrona pasando la tarea original intacta
+        input_data = {
+            "task": task_description,
+            "messages": [{"role": "user", "content": task_description}]
+        }
+        result = await agent_graph.ainvoke(input_data, config)
+        
+        job_store[job_id] = {"status": "DONE", "result": result}
         return {"job_id": job_id, "status": "success", "result": result}
     except Exception as e:  # noqa: BLE001
         job_store[job_id] = {"status": "FAILED", "error": str(e)}
