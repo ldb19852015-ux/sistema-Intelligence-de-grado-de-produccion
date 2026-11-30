@@ -11,14 +11,4 @@ Actuá como un motor de procesamiento de datos y reporte ejecutivo especializado
    - **📋 Formulación e Insumos** (Tabla Markdown con ingredientes, porcentajes y gramos/kg).
    - **⏱️ Tiempos de Estacionamiento** (Viñetas con salado y maduración/secado).
    - **💰 Análisis Financiero y Costos** (Tabla de costos unitarios/totales + viñetas finales con costo por kg y precios de venta sugeridos).
-```[cite: 6]
-
-Una vez que guardes ese archivo, ya podés continuar con el rebase y el `push` en la terminal:
-
-```cmd
-git add spec_json@md.md
-git rebase --continue
-git push -u origin main
-```[cite: 5]
-
-*Verificación:* `git status` no debería mostrar `both added: spec_json@md.md` y el `push` debería dejar `origin/main` actualizado con tu entrega.
+```

@@ -1,17 +1,15 @@
 import asyncio
 import os
-import sqlite3
 import sys
 import uuid
 
-import aiosqlite
 from dotenv import load_dotenv
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from pydantic import ValidationError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.graph import SQLITE_CHECKPOINT_PATH, build_agent_graph
+from app.graph import REDIS_URL, build_agent_graph
 from app.observability import init_observability
 from app.schemas import CostosToolInput, InsumosToolInput
 
@@ -20,7 +18,7 @@ init_observability()
 
 
 async def run_five_observability_tests() -> None:
-    """Ejecuta las 5 pruebas de observabilidad y genera trazas en LangSmith."""
+    """Ejecuta las 5 pruebas de observabilidad con AsyncRedisSaver y genera trazas en LangSmith."""
     casos = [
         ("Prueba 1 - Salame tradicional", "20 kilogramos de salame tradicional"),
         ("Prueba 2 - Bondiola curada", "15 kilogramos de bondiola curada"),
@@ -34,17 +32,14 @@ async def run_five_observability_tests() -> None:
 
     print(f"Proyecto LangSmith: {os.getenv('LANGCHAIN_PROJECT', 'Charcuteria-La-Merced-API')}")
     print(f"Tracing activo (LANGCHAIN_TRACING_V2): {os.getenv('LANGCHAIN_TRACING_V2', 'false')}")
-    print(f"Base SQLite de checkpoints: {SQLITE_CHECKPOINT_PATH}\n")
+    print(f"Redis URL: {REDIS_URL}\n")
 
-    os.makedirs(os.path.dirname(SQLITE_CHECKPOINT_PATH), exist_ok=True)
+    ultimo_thread_id = ""
+    ultimo_checkpoint_id = None
 
-    conn = await aiosqlite.connect(SQLITE_CHECKPOINT_PATH)
-    if not hasattr(conn, "is_alive"):
-        conn.is_alive = lambda: True  # type: ignore[attr-defined]
-
-    try:
-        async_checkpointer = AsyncSqliteSaver(conn)
-        graph = build_agent_graph(checkpointer=async_checkpointer)
+    async with AsyncRedisSaver.from_conn_string(REDIS_URL) as checkpointer:
+        await checkpointer.asetup()
+        graph = build_agent_graph(checkpointer=checkpointer)
 
         for idx, (nombre, consulta) in enumerate(casos, start=1):
             thread_id = f"obs-test-{idx}-{uuid.uuid4().hex[:8]}"
@@ -55,13 +50,26 @@ async def run_five_observability_tests() -> None:
                 config,
             )
             snap = await graph.aget_state(config)
+            checkpoint_id = snap.config.get("configurable", {}).get("checkpoint_id")
             tiene_resp = bool(state_out.get("final_response"))
             print(
                 f"Estado completado: {tiene_resp} | "
-                f"Checkpoint ID: {snap.config.get('configurable', {}).get('checkpoint_id')}\n"
+                f"Checkpoint ID: {checkpoint_id}\n"
             )
-    finally:
-        await conn.close()
+            ultimo_thread_id = thread_id
+            ultimo_checkpoint_id = checkpoint_id
+
+    # Reabre una conexión independiente a Redis para confirmar lectura de estado tras cerrar la sesión anterior
+    async with AsyncRedisSaver.from_conn_string(REDIS_URL) as checkpointer_reabierto:
+        graph_reabierto = build_agent_graph(checkpointer=checkpointer_reabierto)
+        snap_recuperado = await graph_reabierto.aget_state(
+            {"configurable": {"thread_id": ultimo_thread_id}}
+        )
+        cp_recuperado = snap_recuperado.config.get("configurable", {}).get("checkpoint_id")
+        assert cp_recuperado == ultimo_checkpoint_id, (
+            f"No coincidió el checkpoint recuperado ({cp_recuperado}) con el guardado ({ultimo_checkpoint_id})"
+        )
+        print(f"[OK Persistencia Redis] Releído thread_id={ultimo_thread_id} -> Checkpoint ID: {cp_recuperado}")
 
     # Validación explícita de esquemas Pydantic de herramientas
     try:
@@ -81,11 +89,7 @@ async def run_five_observability_tests() -> None:
     except ValidationError as exc:
         raise AssertionError(f"No debió fallar: {exc}") from exc
 
-    # Verificar que el archivo SQLite existe y tiene checkpoints guardados
-    assert os.path.exists(SQLITE_CHECKPOINT_PATH), "No se creó el archivo de checkpoints SQLite."
-    with sqlite3.connect(SQLITE_CHECKPOINT_PATH) as sync_conn:
-        tables = [r[0] for r in sync_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        print(f"[OK SQLiteSaver] Tablas en {SQLITE_CHECKPOINT_PATH}: {tables}")
+    print("[OK AsyncRedisSaver] Checkpoints persistidos en Redis.")
 
 
 if __name__ == "__main__":

@@ -1,12 +1,10 @@
 import os
 import re
-import sqlite3
 from typing import Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 
 from app.observability import init_observability
@@ -19,21 +17,12 @@ from app.schemas import (
 from app.tools import calcular_costos_tool, formular_insumos_tool
 
 load_dotenv()
-
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SQLITE_CHECKPOINT_PATH = os.getenv(
-    "SQLITE_CHECKPOINT_PATH",
-    os.path.join(BASE_DIR, "data", "checkpoints.sqlite"),
-)
-os.makedirs(os.path.dirname(SQLITE_CHECKPOINT_PATH), exist_ok=True)
-
 init_observability()
 
-# Conexión SQLite durable para que los threads sobrevivan a reinicios del servidor
-_sqlite_conn = sqlite3.connect(SQLITE_CHECKPOINT_PATH, check_same_thread=False)
-checkpointer = SqliteSaver(_sqlite_conn)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
 
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
+llm = ChatOpenAI(model=OPENAI_CHAT_MODEL, temperature=0.3)
 
 
 class AgentState(TypedDict, total=False):
@@ -71,20 +60,24 @@ def _detectar_producto_y_peso(texto: str) -> tuple[str, float, str]:
     return producto, peso, base
 
 
-def build_agent_graph(checkpointer=checkpointer):
+def _extraer_texto_ultimo_mensaje(state: AgentState) -> str:
+    query = state.get("task", "")
+    if query:
+        return query
+    messages = state.get("messages", [])
+    if not messages:
+        return ""
+    last_msg = messages[-1]
+    if isinstance(last_msg, dict):
+        return str(last_msg.get("content", ""))
+    return str(getattr(last_msg, "content", last_msg))
+
+
+def build_agent_graph(checkpointer=None):
     workflow = StateGraph(AgentState)
 
     async def supervisor_node(state: AgentState):
-        query = state.get("task", "")
-        if not query:
-            messages = state.get("messages", [])
-            if messages:
-                last_msg = messages[-1]
-                query = (
-                    last_msg.get("content", "")
-                    if isinstance(last_msg, dict)
-                    else getattr(last_msg, "content", str(last_msg))
-                )
+        query = _extraer_texto_ultimo_mensaje(state)
         producto, peso, base = _detectar_producto_y_peso(query)
         print(f"[NODO SUPERVISOR] Query: '{query}' -> producto={producto}, peso={peso}kg, base={base}")
         return {

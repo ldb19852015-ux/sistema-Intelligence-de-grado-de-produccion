@@ -1,22 +1,20 @@
+from contextlib import asynccontextmanager
 import json
 import os
 import sqlite3
 import uuid
 from typing import Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from pydantic import BaseModel, Field
 
-from app.graph import build_agent_graph
+from app.graph import REDIS_URL, build_agent_graph
 from app.worker import run_background_task
-
-app = FastAPI(title="API Multi-Agente - Charcutería La Merced", version="1.1.0")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOBS_DB_PATH = os.getenv("JOBS_DB_PATH", os.path.join(BASE_DIR, "data", "jobs_store.sqlite"))
 os.makedirs(os.path.dirname(JOBS_DB_PATH), exist_ok=True)
-
-agent_graph = build_agent_graph()
 
 
 def _init_jobs_db() -> None:
@@ -35,7 +33,13 @@ def _init_jobs_db() -> None:
         conn.commit()
 
 
-def _save_job(job_id: str, status: str, task: str, result: Optional[dict | str] = None, error: Optional[str] = None) -> None:  # noqa: UP045
+def _save_job(
+    job_id: str,
+    status: str,
+    task: str,
+    result: Optional[dict | str] = None,
+    error: Optional[str] = None,
+) -> None:  # noqa: UP045
     _init_jobs_db()
     result_str = json.dumps(result, ensure_ascii=False) if result is not None else None
     with sqlite3.connect(JOBS_DB_PATH) as conn:
@@ -86,20 +90,27 @@ class ApprovalRequest(BaseModel):
     approved: bool = Field(..., description="Confirma si se aprueba la ejecución del lote.")
 
 
-@app.on_event("startup")
-async def startup_event() -> None:
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     _init_jobs_db()
+    async with AsyncRedisSaver.from_conn_string(REDIS_URL) as saver:
+        await saver.asetup()
+        app.state.graph = build_agent_graph(checkpointer=saver)
+        yield
+
+
+app = FastAPI(title="API Multi-Agente - Charcutería La Merced", version="1.2.0", lifespan=lifespan)
 
 
 @app.post("/tasks/")
-async def create_task(request: TaskRequest, background_tasks: BackgroundTasks):
+async def create_task(request_body: TaskRequest, request: Request, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
-    _save_job(job_id=job_id, status="PENDING", task=request.task)
-    background_tasks.add_task(run_background_task, job_id, request.task)
+    _save_job(job_id=job_id, status="PENDING", task=request_body.task)
+    background_tasks.add_task(run_background_task, job_id, request_body.task, request.app.state.graph)
     return {
         "job_id": job_id,
         "status": "PENDING",
-        "message": "Tarea encolada correctamente en segundo plano con persistencia SQLite.",
+        "message": "Tarea encolada correctamente en segundo plano con persistencia en Redis.",
     }
 
 
@@ -112,7 +123,7 @@ async def get_task_status(job_id: str):
 
 
 @app.post("/tasks/{job_id}/approve")
-async def approve_task(job_id: str, approval: ApprovalRequest):
+async def approve_task(job_id: str, approval: ApprovalRequest, request: Request):
     job_data = _get_job(job_id)
     if not job_data:
         raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
@@ -122,9 +133,10 @@ async def approve_task(job_id: str, approval: ApprovalRequest):
 
     task_description = job_data.get("task") or "20 kg de salame"
     config = {"configurable": {"thread_id": job_id}}
+    agent_graph = request.app.state.graph
 
     try:
-        state_snapshot = agent_graph.get_state(config)
+        state_snapshot = await agent_graph.aget_state(config)
         existing_values = state_snapshot.values if state_snapshot else {}
         if existing_values and existing_values.get("final_response"):
             _save_job(job_id=job_id, status="DONE", task=task_description, result=existing_values)
@@ -137,6 +149,6 @@ async def approve_task(job_id: str, approval: ApprovalRequest):
         result = await agent_graph.ainvoke(input_data, config)
         _save_job(job_id=job_id, status="DONE", task=task_description, result=result)
         return {"job_id": job_id, "status": "success", "result": result}
-    except Exception as e:  # noqa: BLE001
-        _save_job(job_id=job_id, status="FAILED", task=task_description, error=str(e))
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as exc:  # noqa: BLE001
+        _save_job(job_id=job_id, status="FAILED", task=task_description, error=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
