@@ -19,7 +19,6 @@ from app.schemas import (
 from app.tools import calcular_costos_tool, formular_insumos_tool
 
 load_dotenv()
-init_observability()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SQLITE_CHECKPOINT_PATH = os.getenv(
@@ -27,6 +26,8 @@ SQLITE_CHECKPOINT_PATH = os.getenv(
     os.path.join(BASE_DIR, "data", "checkpoints.sqlite"),
 )
 os.makedirs(os.path.dirname(SQLITE_CHECKPOINT_PATH), exist_ok=True)
+
+init_observability()
 
 # Conexión SQLite durable para que los threads sobrevivan a reinicios del servidor
 _sqlite_conn = sqlite3.connect(SQLITE_CHECKPOINT_PATH, check_same_thread=False)
@@ -70,7 +71,7 @@ def _detectar_producto_y_peso(texto: str) -> tuple[str, float, str]:
     return producto, peso, base
 
 
-def build_agent_graph():
+def build_agent_graph(checkpointer=checkpointer):
     workflow = StateGraph(AgentState)
 
     async def supervisor_node(state: AgentState):

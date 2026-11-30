@@ -1,6 +1,7 @@
 import asyncio
 import os
 
+from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -21,6 +22,8 @@ from app.schemas import (
 )
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(dotenv_path=os.path.join(BASE_DIR, ".env"))
+
 DB_DIR_INSUMOS = os.path.join(BASE_DIR, "data", "vector_db_insumos")
 DB_DIR_COSTOS = os.path.join(BASE_DIR, "data", "vector_db_costos")
 
